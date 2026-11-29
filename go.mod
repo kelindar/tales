@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/kelindar/async v1.6.0
 	github.com/kelindar/roaring v0.0.6
-	github.com/kelindar/s3 v0.4.0
+	github.com/kelindar/s3 v0.4.1
 	github.com/klauspost/compress v1.20.0
 	github.com/stretchr/testify v1.11.1
 )
