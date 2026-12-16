@@ -446,12 +446,33 @@ func TestLifecycle(t *testing.T) {
 	require.Error(t, service.Log("late", 1))
 }
 
+func BenchmarkConcurrentLog(b *testing.B) {
+	server := s3mock.New("events", "us-east-1")
+	defer server.Close()
+	service := testService(b, server, "parallel", "writer")
+	defer service.Close()
+	b.SetParallelism(4)
+	require.NoError(b, service.Sync(context.Background()))
+	b.ResetTimer()
+	defer b.StopTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if err := service.Log("hello", 1); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
 func BenchmarkLog(b *testing.B) {
 	server := s3mock.New("events", "us-east-1")
 	defer server.Close()
 	service := testService(b, server, "bench", "writer")
 	defer service.Close()
+	require.NoError(b, service.Sync(context.Background()))
 	b.ResetTimer()
+	defer b.StopTimer()
 	for range b.N {
 		_ = service.Log("hello", 1)
 	}
@@ -575,5 +596,17 @@ func (c *blockingListClient) List(ctx context.Context, prefix string) iter.Seq2[
 			return
 		}
 		c.Client.List(ctx, prefix)(yield)
+	}
+}
+
+func BenchmarkService(b *testing.B) {
+	server := s3mock.New("events", "us-east-1")
+	defer server.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		service := testService(b, server, "init", "writer")
+		if err := service.Close(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

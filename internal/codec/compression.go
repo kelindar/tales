@@ -9,6 +9,9 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// ChunkTarget is the raw byte threshold for flushing a writer.
+const ChunkTarget = 8 << 20
+
 // Codec handles ZSTD compression and decompression operations.
 type Codec struct {
 	encoder *zstd.Encoder
@@ -17,14 +20,14 @@ type Codec struct {
 
 // NewCodec creates a new codec with ZSTD encoder and decoder.
 func NewCodec() (*Codec, error) {
-	// Create encoder with default settings
-	encoder, err := zstd.NewWriter(nil)
+	// The single writer encodes one frame at a time. Reuse its workspace.
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		return nil, &CompressionError{Operation: "create encoder", Err: err}
 	}
 
 	// Writers flush at 8 MiB, with at most one final uint16-sized event.
-	decoder, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(8<<20+math.MaxUint16))
+	decoder, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(ChunkTarget+math.MaxUint16))
 	if err != nil {
 		encoder.Close() // Clean up encoder if decoder creation fails
 		return nil, &CompressionError{Operation: "create decoder", Err: err}

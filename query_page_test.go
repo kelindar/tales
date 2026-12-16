@@ -163,6 +163,56 @@ func TestPageParity(t *testing.T) {
 	}
 }
 
+func TestChunkPruning(t *testing.T) {
+	server := s3mock.New("events", "us-east-1")
+	defer server.Close()
+	ctx := context.Background()
+	day := time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC)
+	now := day
+	service := testService(t, server, "chunks", "writer", func(c *config) {
+		c.now = func() time.Time { return now }
+	})
+	defer service.Close()
+
+	// All timestamps tie, so both pruning and cursor order depend on
+	// writer-relative ordinals across differently sized chunks.
+	for _, chunk := range [][]string{{"a", "b"}, {"c"}, {"d", "e", "f"}} {
+		for i, text := range chunk {
+			actors := []uint32{1}
+			if i == 0 {
+				actors = append(actors, 2)
+			}
+			require.NoError(t, service.Log(text, actors...))
+		}
+		require.NoError(t, service.Sync(ctx))
+	}
+	now = day.Add(72 * time.Hour)
+	meter := &measuredClient{Client: service.s3Client}
+	service.s3Client = meter
+	for _, stage := range []string{"writer", "compact"} {
+		t.Run(stage, func(t *testing.T) {
+			if stage == "compact" {
+				require.NoError(t, service.Compact(ctx, day))
+			}
+			from, to := day, day.Add(time.Hour)
+			all, sparse := []string{"a", "b", "c", "d", "e", "f"}, []string{"a", "c", "d"}
+			for range 2 {
+				meter.requests = 0
+				first, next, err := service.Page(ctx, from, to, Zero, 1, 1)
+				require.NoError(t, err)
+				assert.NotEmpty(t, next)
+				assert.Equal(t, all[:1], eventTexts(first))
+				assert.Equal(t, 2, meter.requests, "one bitmap and one payload")
+				assert.Equal(t, all, eventTexts(pageAllEvents(t, service, from, to, 1, 1)))
+				assert.Equal(t, sparse, eventTexts(pageAllEvents(t, service, from, to, 1, 1, 2)))
+				from, to = to, from
+				slices.Reverse(all)
+				slices.Reverse(sparse)
+			}
+		})
+	}
+}
+
 func TestPageSelection(t *testing.T) {
 	refs := make([]eventRef, 97)
 	for i := range refs {

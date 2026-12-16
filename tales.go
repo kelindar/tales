@@ -15,8 +15,6 @@ import (
 	"github.com/kelindar/tales/internal/s3"
 )
 
-const chunkTarget = 8 << 20
-
 // Event is a validated log event. Its projections are zero-copy and read-only;
 // use Clone before retaining or modifying their backing data.
 type Event = codec.Event
@@ -129,7 +127,7 @@ func New(bucket, region string, opts ...Option) (*Service, error) {
 		config:      cfg,
 		s3Client:    client,
 		codec:       c,
-		commands:    make(chan command, cfg.BufferSize),
+		commands:    make(chan command, 128), // Synchronous callers bound queue demand.
 		discovery:   make(map[string]discoveryCache),
 		compactMeta: make(map[string]*codec.CompactMetadata),
 		compactMiss: make(map[string]time.Time),
@@ -237,7 +235,13 @@ func (l *Service) Scan(ctx context.Context, from, to time.Time, actors ...uint32
 			yield(Event{}, err)
 			return
 		}
-		l.scan(ctx, snapshot, from.UTC(), to.UTC(), actors, yield)
+		window := newWindow(from.UTC(), to.UTC())
+		err = l.scan(ctx, snapshot, window, actors, 0, func(ref eventRef) bool {
+			return yield(ref.event, nil)
+		})
+		if err != nil {
+			yield(Event{}, err)
+		}
 	}
 }
 
@@ -329,7 +333,7 @@ func (l *Service) accept(state *writerState, cmd *logCmd) error {
 	if err := state.buffer.Add(cmd.day, cmd.entry); err != nil {
 		return err
 	}
-	if state.buffer.Bytes() >= chunkTarget {
+	if state.buffer.Bytes() >= codec.ChunkTarget {
 		return l.flushState(context.Background(), state)
 	}
 	return nil

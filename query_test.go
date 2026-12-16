@@ -3,6 +3,7 @@ package tales
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -70,6 +71,9 @@ func TestQueryTime(t *testing.T) {
 		events := collectEvents(t, service.Scan(context.Background(), first, second, 1))
 		require.Equal(t, []string{"last", "first"}, eventTexts(events))
 		require.Equal(t, []time.Time{first, second}, []time.Time{events[0].Time(), events[1].Time()})
+		assert.Equal(t, []string{"last", "first"}, eventTexts(pageAllEvents(t, service, first, second, 1, 1)))
+		assert.Equal(t, []string{"first", "last"}, eventTexts(pageAllEvents(t, service, second, first, 1, 1)))
+		assert.Empty(t, pageAllEvents(t, service, first.Add(time.Nanosecond), second.Add(-time.Nanosecond), 1, 1))
 	})
 
 	t.Run("clock rollback", func(t *testing.T) {
@@ -580,7 +584,11 @@ func collectRaw(raw []byte, expected uint32, day, from, to time.Time, actors []u
 		capacity = min(capacity, int(selected.Count()))
 	}
 	found := eventSelection{refs: make([]eventRef, 0, capacity)}
-	if err := found.collectFrames(raw, expected, 0, day, from, to, actors, writer, base, selected); err != nil {
+	id, err := strconv.ParseUint(writer, 16, 64)
+	if err != nil {
+		return nil, err
+	}
+	if err := found.collectFrames(raw, expected, 0, frameQuery{day: day, from: from, to: to, actors: actors, writer: id, base: base, selected: selected}); err != nil {
 		return nil, err
 	}
 	return found.refs, nil
