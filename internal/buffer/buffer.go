@@ -3,7 +3,9 @@ package buffer
 import (
 	"bytes"
 	"fmt"
-	"sort"
+	"maps"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/kelindar/roaring"
@@ -11,17 +13,18 @@ import (
 )
 
 type Buffer struct {
-	codec *codec.Codec
-	data  []byte
-	index map[uint32]*roaring.Bitmap
-	count int
-	max   int
-	day   time.Time
-	time  [2]uint32
+	codec  *codec.Codec
+	data   []byte
+	hint   int
+	index  map[uint32]*roaring.Bitmap
+	count  int
+	max    int
+	day    time.Time
+	blocks []codec.Block
 }
 
 func New(maxEntries int, c *codec.Codec) *Buffer {
-	return &Buffer{codec: c, data: make([]byte, 0, 8<<20), index: make(map[uint32]*roaring.Bitmap), max: maxEntries}
+	return &Buffer{codec: c, index: make(map[uint32]*roaring.Bitmap), max: maxEntries}
 }
 
 func (b *Buffer) Size() int      { return b.count }
@@ -35,14 +38,34 @@ func (b *Buffer) Add(day time.Time, entry codec.LogEntry) error {
 	if b.count > 0 && !b.day.Equal(day) {
 		return fmt.Errorf("event day changed")
 	}
-	if b.count == 0 {
-		b.day = day
-		b.time = [2]uint32{entry.Millis(), entry.Millis()}
-	} else {
-		b.time[0] = min(b.time[0], entry.Millis())
-		b.time[1] = max(b.time[1], entry.Millis())
+	if _, size, err := codec.ValidateEntry(entry); err != nil {
+		return err
+	} else if size != len(entry) {
+		return fmt.Errorf("trailing event bytes")
 	}
+
+	const target = 256 << 10
+	millis := entry.Millis()
 	ordinal := uint32(b.count)
+	b.day = day
+
+	// Size tracks raw bytes until Take replaces it with the compressed size.
+	if len(b.blocks) == 0 || b.blocks[len(b.blocks)-1].Size+int64(len(entry)) > target {
+		b.blocks = append(b.blocks, codec.Block{First: ordinal, Time: &[2]uint32{millis, millis}})
+	}
+	block := &b.blocks[len(b.blocks)-1]
+	block.Entries++
+	block.Size += int64(len(entry))
+	block.Time[0] = min(block.Time[0], millis)
+	block.Time[1] = max(block.Time[1], millis)
+
+	if needed := len(b.data) + len(entry); needed > cap(b.data) {
+		// Allocate lazily. Repeated batches usually fit their predecessor.
+		growth := min(2*cap(b.data), codec.ChunkTarget+math.MaxUint16)
+		data := make([]byte, len(b.data), max(needed, b.hint, growth))
+		copy(data, b.data)
+		b.data = data
+	}
 	b.data = append(b.data, entry...)
 	b.count++
 	for actor := range entry.Actors() {
@@ -56,97 +79,56 @@ func (b *Buffer) Add(day time.Time, entry codec.LogEntry) error {
 	return nil
 }
 
-type Index struct {
-	Actor uint32
-	Data  []byte
-}
-
 type Batch struct {
-	Blocks  []codec.Block
+	codec.ChunkEntry
 	Day     time.Time
 	Raw     []byte
-	Data    []byte
-	Indexes []Index
-	Entries uint32
-	Time    [2]uint32
+	Payload []byte
 }
 
 func (b *Buffer) Take() (*Batch, error) {
 	if b.count == 0 {
 		return nil, nil
 	}
-	raw := append([]byte(nil), b.data...)
-	compressed, blocks, err := b.compress()
-	if err != nil {
-		return nil, err
-	}
-	actors := make([]uint32, 0, len(b.index))
-	for actor := range b.index {
-		actors = append(actors, actor)
-	}
-	sort.Slice(actors, func(i, j int) bool { return actors[i] < actors[j] })
-	var indexBuf bytes.Buffer
-	starts := make([]int, len(actors))
-	for i, actor := range actors {
-		starts[i] = indexBuf.Len()
-		if _, err := b.index[actor].WriteTo(&indexBuf); err != nil {
+
+	var buf bytes.Buffer
+	actors := make(map[uint32]codec.Range, len(b.index))
+	for _, actor := range slices.Sorted(maps.Keys(b.index)) {
+		start := int64(buf.Len())
+		size, err := b.index[actor].WriteTo(&buf)
+		if err != nil {
 			return nil, err
 		}
+		actors[actor] = codec.Range{Offset: start, Size: size}
 	}
-	blob := indexBuf.Bytes()
-	indexes := make([]Index, len(actors))
-	for i, actor := range actors {
-		start := starts[i]
-		end := len(blob)
-		if i+1 < len(actors) {
-			end = starts[i+1]
-		}
-		indexes[i] = Index{Actor: actor, Data: blob[start:end]}
+
+	meta := codec.ChunkEntry{
+		Version: 1, Blocks: b.blocks, Entries: uint32(b.count), Time: *b.blocks[0].Time,
+		Actors: actors, BitmapSize: int64(buf.Len()),
 	}
-	batch := &Batch{Day: b.day, Raw: raw, Data: compressed, Blocks: blocks, Indexes: indexes, Entries: uint32(b.count), Time: b.time}
-	b.data = b.data[:0]
+	payload := buf.Bytes()
+	raw := b.data
+	for i := range b.blocks {
+		block := &b.blocks[i]
+		start := int64(len(payload))
+		payload = b.codec.Append(payload, raw[:block.Size])
+		raw = raw[block.Size:]
+		block.Offset = start - meta.BitmapSize
+		block.Size = int64(len(payload)) - start
+		meta.Time[0] = min(meta.Time[0], block.Time[0])
+		meta.Time[1] = max(meta.Time[1], block.Time[1])
+	}
+	meta.Size = int64(len(payload))
+	meta.Data = codec.Range{Offset: meta.BitmapSize, Size: meta.Size - meta.BitmapSize}
+	batch := &Batch{ChunkEntry: meta, Day: b.day, Raw: b.data, Payload: payload}
+
+	// Snapshots can outlive the batch, so never reuse its backing array.
 	clear(b.index)
-	b.count = 0
-	b.day = time.Time{}
-	b.time = [2]uint32{}
+	*b = Buffer{codec: b.codec, index: b.index, max: b.max, hint: len(b.data)}
 	return batch, nil
 }
 
+// Snapshot returns a read-only prefix that remains valid across Add and Take.
 func (b *Buffer) Snapshot() (time.Time, []byte, uint32) {
-	return b.day, append([]byte(nil), b.data...), uint32(b.count)
-}
-
-func (b *Buffer) compress() ([]byte, []codec.Block, error) {
-	const target = 256 << 10
-	var data []byte
-	var blocks []codec.Block
-	var first uint32
-	for start := 0; start < len(b.data); {
-		end := start
-		var count uint32
-		var bounds [2]uint32
-		for end < len(b.data) {
-			entry, size, err := codec.ValidateEntry(b.data[end:])
-			if err != nil {
-				return nil, nil, err
-			}
-			if end > start && end-start+size > target {
-				break
-			}
-			if count == 0 {
-				bounds = [2]uint32{entry.Millis(), entry.Millis()}
-			} else {
-				bounds[0] = min(bounds[0], entry.Millis())
-				bounds[1] = max(bounds[1], entry.Millis())
-			}
-			end += size
-			count++
-		}
-		offset := len(data)
-		data = b.codec.Append(data, b.data[start:end])
-		blocks = append(blocks, codec.Block{First: first, Entries: count, Offset: int64(offset), Size: int64(len(data) - offset), Time: &bounds})
-		first += count
-		start = end
-	}
-	return data, blocks, nil
+	return b.day, slices.Clip(b.data), uint32(b.count)
 }

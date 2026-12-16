@@ -50,13 +50,12 @@ func (s *eventSelection) add(ref eventRef) {
 }
 
 func (s *eventSelection) before(a, b *eventRef) bool {
-	if a.millis != b.millis {
-		return (a.millis < b.millis) == s.ascending
-	}
-	if a.writer != b.writer {
-		return (a.writer < b.writer) == s.ascending
-	}
-	return a.position != b.position && (a.position < b.position) == s.ascending
+	order := a.key().compare(b.key())
+	return order != 0 && (order < 0) == s.ascending
+}
+
+func (s *eventSelection) skipChunk(q frameQuery, bounds [2]uint32, entries uint32) bool {
+	return s.skipBlock(codec.Block{Time: &bounds, Entries: entries}, q.day.UnixMilli(), q.writer, q.base)
 }
 
 // Bounds are optimistic: timestamp extrema need not occur at ordinal extrema.

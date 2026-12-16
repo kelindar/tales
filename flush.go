@@ -142,40 +142,18 @@ func (state *writerState) encodeManifest(manifest, next *codec.Manifest) ([]byte
 }
 
 func (l *Service) uploadPendingChunk(ctx context.Context, day string, pending *pendingBatch) (*codec.ChunkEntry, error) {
-	actors := make(map[uint32]codec.Range, len(pending.batch.Indexes))
-	var offset int64
-	size := len(pending.batch.Data)
-	for _, index := range pending.batch.Indexes {
-		actors[index.Actor] = codec.Range{Offset: offset, Size: int64(len(index.Data))}
-		offset += int64(len(index.Data))
-		size += len(index.Data)
-	}
-	payload := make([]byte, 0, size)
-	for _, index := range pending.batch.Indexes {
-		payload = append(payload, index.Data...)
-	}
-	payload = append(payload, pending.batch.Data...)
 	key := keyOfChunk(day, l.config.WriterID, pending.sequence)
-	etag, err := l.s3Client.Upload(ctx, key, payload)
+	etag, err := l.s3Client.Upload(ctx, key, pending.batch.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("upload writer chunk: %w", err)
 	}
-	chunk := &codec.ChunkEntry{
-		Version:    1,
-		Blocks:     pending.batch.Blocks,
-		Sequence:   codec.Sequence(pending.sequence),
-		Entries:    pending.batch.Entries,
-		Time:       pending.batch.Time,
-		BitmapSize: offset,
-		Data:       codec.Range{Offset: offset, Size: int64(len(pending.batch.Data))},
-		Size:       int64(len(payload)),
-		ETag:       etag,
-		Actors:     actors,
-	}
-	if err := codec.ValidateChunk(*chunk); err != nil {
+	chunk := pending.batch.ChunkEntry
+	chunk.Sequence = codec.Sequence(pending.sequence)
+	chunk.ETag = etag
+	if err := codec.ValidateChunk(chunk); err != nil {
 		return nil, fmt.Errorf("generated chunk metadata: %w", err)
 	}
-	return chunk, nil
+	return &chunk, nil
 }
 
 func (l *Service) downloadManifest(ctx context.Context, day, writer string) (*codec.Manifest, error) {

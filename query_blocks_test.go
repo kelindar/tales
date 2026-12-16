@@ -85,7 +85,7 @@ func TestPayloadReads(t *testing.T) {
 				client := &payloadClient{data: append([]byte{9, 9, 9}, encoded...)}
 				service := &Service{codec: c, s3Client: client}
 				var found eventSelection
-				err := service.queryPayload(context.Background(), codec.ObjectRange{Offset: 3, Size: int64(len(encoded))}, directory, 4, day, from, to, []uint32{1}, "0000000000000001", 100, selected, &found)
+				err := service.queryPayload(context.Background(), codec.ObjectRange{Offset: 3, Size: int64(len(encoded))}, directory, 4, frameQuery{day: day, from: from, to: to, writer: 1, base: 100, selected: selected}, nil, &found)
 				require.NoError(t, err)
 				got := found.refs
 				// Check both directions, ties, rollback, payload offsets and writer-local positions.
@@ -108,6 +108,23 @@ func TestPayloadReads(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("small gap", func(t *testing.T) {
+		selected := roaring.New()
+		selected.Set(0)
+		selected.Set(2)
+		client := &payloadClient{data: slices.Clone(data)}
+		client.data[blocks[1].Offset] ^= 0xff // A bridged frame must not be decoded.
+		service := &Service{codec: c, s3Client: client}
+		q := frameQuery{day: day, from: day, to: day.Add(time.Second), selected: selected}
+		for _, ascending := range []bool{true, false} {
+			client.requests = 0
+			found := eventSelection{limit: 3, ascending: ascending}
+			require.NoError(t, service.queryPayload(context.Background(), codec.ObjectRange{}, blocks, 4, q, nil, &found))
+			assert.Len(t, found.refs, 2)
+			assert.Equal(t, 1, client.requests)
+		}
+	})
 
 	t.Run("errors", func(t *testing.T) {
 		selected := roaring.New()
@@ -144,7 +161,7 @@ func TestPayloadReads(t *testing.T) {
 				}
 				service := &Service{codec: c, s3Client: client}
 				found := eventSelection{limit: 1}
-				err := service.queryPayload(ctx, codec.ObjectRange{Size: int64(len(client.data))}, directory, 4, day, day, day.Add(time.Second), []uint32{1}, "0000000000000001", 0, selected, &found)
+				err := service.queryPayload(ctx, codec.ObjectRange{Size: int64(len(client.data))}, directory, 4, frameQuery{day: day, from: day, to: day.Add(time.Second), writer: 1, selected: selected}, nil, &found)
 				assert.Error(t, err)
 				switch scenario {
 				case "range":
@@ -328,7 +345,7 @@ func benchmarkPayload(b *testing.B, count, size int, random bool) {
 				data := whole
 				var blocks []codec.Block
 				if format == "blocks" {
-					data, blocks = batch.Data, batch.Blocks
+					data, blocks = batch.Payload[batch.BitmapSize:], batch.Blocks
 				}
 				etag, err := service.s3Client.Upload(context.Background(), "payload", data)
 				require.NoError(b, err)
@@ -339,7 +356,7 @@ func benchmarkPayload(b *testing.B, count, size int, random bool) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					var found eventSelection
-					err := service.queryPayload(context.Background(), codec.ObjectRange{Key: "payload", ETag: etag, Size: int64(len(data))}, blocks, batch.Entries, day, day, day.Add(time.Hour), []uint32{1}, service.config.WriterID, 0, selected, &found)
+					err := service.queryPayload(context.Background(), codec.ObjectRange{Key: "payload", ETag: etag, Size: int64(len(data))}, blocks, batch.Entries, frameQuery{day: day, from: day, to: day.Add(time.Hour), writer: 1, selected: selected, dense: selected.Count() == int(batch.Entries)}, nil, &found)
 					if err != nil {
 						b.Fatal(err)
 					}

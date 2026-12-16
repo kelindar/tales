@@ -20,6 +20,10 @@ func TestBatchSnapshot(t *testing.T) {
 	day := time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC)
 	first, _ := codec.NewLogEntry(10, "a", []uint32{9, 1})
 	second, _ := codec.NewLogEntry(10, "b", []uint32{1})
+	assert.Zero(t, cap(buf.data))
+	assert.Error(t, buf.Add(day, first[:len(first)-1]))
+	assert.Error(t, buf.Add(day, append(first, 0)))
+	assert.Zero(t, buf.Size())
 	require.NoError(t, buf.Add(day, first))
 	require.Equal(t, day, buf.Day())
 	require.Positive(t, buf.Bytes())
@@ -27,24 +31,28 @@ func TestBatchSnapshot(t *testing.T) {
 	require.Error(t, buf.Add(day, first))
 
 	_, snapshot, count := buf.Snapshot()
-	snapshot[0] = 0
-	require.NotEqual(t, snapshot[0], buf.data[0])
+	assert.Same(t, &snapshot[0], &buf.data[0])
+	assert.Equal(t, len(snapshot), cap(snapshot))
 	require.Equal(t, uint32(2), count)
 
 	batch, err := buf.Take()
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), batch.Entries)
 	require.Equal(t, [2]uint32{10, 10}, batch.Time)
-	require.Equal(t, []uint32{1, 9}, []uint32{batch.Indexes[0].Actor, batch.Indexes[1].Actor})
-	bitmap, err := roaring.ReadFrom(bytes.NewReader(batch.Indexes[0].Data))
+	assert.Zero(t, batch.Actors[1].Offset)
+	assert.Equal(t, batch.Actors[1].Size, batch.Actors[9].Offset)
+	bitmap, err := roaring.ReadFrom(bytes.NewReader(batch.Payload[:batch.Actors[1].Size]))
 	require.NoError(t, err)
 	require.True(t, bitmap.Contains(0))
 	require.True(t, bitmap.Contains(1))
 	require.Zero(t, buf.Size())
 	require.Zero(t, buf.Bytes())
 	require.True(t, buf.Day().IsZero())
+	assert.Same(t, &snapshot[0], &batch.Raw[0])
+	require.NoError(t, buf.Add(day, second))
+	assert.Equal(t, []byte(first), snapshot[:len(first)])
 
-	raw, err := c.Decompress(batch.Data)
+	raw, err := c.Decompress(batch.Payload[batch.BitmapSize:])
 	require.NoError(t, err)
 	_, err = codec.ValidateEntries(raw, 2)
 	require.NoError(t, err)
@@ -64,11 +72,11 @@ func TestBlockBoundaries(t *testing.T) {
 		}
 		batch, err := buf.Take()
 		require.NoError(t, err)
-		require.NoError(t, codec.ValidateBlocks(1, batch.Blocks, batch.Entries, int64(len(batch.Data))))
+		require.NoError(t, codec.ValidateBlocks(1, batch.Blocks, batch.Entries, int64(len(batch.Payload[batch.BitmapSize:]))))
 		var rebuilt []byte
 		for _, block := range batch.Blocks {
 			assert.Equal(t, &[2]uint32{0, 0}, block.Time)
-			raw, err := c.Decompress(batch.Data[block.Offset : block.Offset+block.Size])
+			raw, err := c.Decompress(batch.Payload[batch.BitmapSize:][block.Offset : block.Offset+block.Size])
 			require.NoError(t, err)
 			assert.LessOrEqual(t, len(raw), 256<<10)
 			_, err = codec.ValidateEntries(raw, block.Entries)
@@ -97,8 +105,7 @@ func TestBlockBoundaries(t *testing.T) {
 
 	t.Run("malformed frame", func(t *testing.T) {
 		buf := New(1, c)
-		buf.data = []byte{1}
-		_, _, err := buf.compress()
+		err := buf.Add(day, []byte{1})
 		assert.Error(t, err)
 	})
 
@@ -124,4 +131,25 @@ func TestBufferDayGuard(t *testing.T) {
 	day := time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC)
 	require.NoError(t, buf.Add(day, entry))
 	require.Error(t, buf.Add(day.AddDate(0, 0, 1), entry))
+}
+
+func BenchmarkBatch(b *testing.B) {
+	c, err := codec.NewCodec()
+	require.NoError(b, err)
+	defer c.Close()
+	day := time.Now().UTC()
+	entry, err := codec.NewLogEntry(1, strings.Repeat("x", 1012), []uint32{1})
+	require.NoError(b, err)
+	buf := New(8192, c)
+	b.ReportAllocs()
+	for b.Loop() {
+		for range 8192 {
+			if err := buf.Add(day, entry); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if _, err := buf.Take(); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
